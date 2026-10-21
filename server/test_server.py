@@ -169,5 +169,80 @@ class SSRF(unittest.TestCase):
             srv.shutdown()
 
 
+class Accounts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        server.HISTORY["db"] = os.path.join(cls.tmp, "h.db")
+        server.db().close()
+        cls.a = server.accounts.Auth(server.HISTORY["db"])
+        cls.srv = serve(server.Handler, allow_any_host=False, auth=cls.a, public_origin=None, client_ip_header=None)
+        cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+        server.ENDPOINTS.clear(); server.TOOLS.update(docs=None, docs_key=None, search=None)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        server.HISTORY["db"] = None
+
+    def req(self, path, body=None, cookie=None, method=None, x=True):
+        h = {"Content-Type": "application/json"}
+        if x: h["X-DUI"] = "1"
+        if cookie: h["Cookie"] = cookie
+        return call(self.base + path, json.dumps(body).encode() if body is not None else None, h, method)
+
+    def test_flow(self):
+        self.assertEqual(self.req("/api/history")[0], 200)                       # accounts off until a user exists
+        server.db().execute("INSERT INTO runs (user_id,t,title,request,response) VALUES (0,1,'old','{}','{}')").connection.commit()
+        self.a.add("Ann", "correct horse battery", "admin")                      # adopts the old row
+        self.a.add("bob", "another long password")
+        self.assertEqual(self.req("/api/history")[0], 401)
+        self.assertEqual(self.req("/api/tools")[0], 401)
+        self.assertEqual(self.req("/tools/read?url=http://127.0.0.1/")[0], 401)
+        self.assertEqual(self.req("/health")[0], 200)
+        self.assertEqual(self.req("/")[0], 200)                                  # the app itself loads so it can show the login
+        self.assertEqual(self.req("/api/auth/login", {"name": "ann", "password": "nope-nope-nope"})[0], 401)
+        self.assertEqual(self.req("/api/auth/login", {"name": "ann", "password": "correct horse battery"}, x=False)[0], 403)
+        st, _, hd = self.req("/api/auth/login", {"name": "ANN", "password": "correct horse battery"})
+        self.assertEqual(st, 200)
+        sc = hd["Set-Cookie"]
+        self.assertIn("HttpOnly", sc); self.assertIn("SameSite=Strict", sc)
+        ann = sc.split(";")[0]
+        self.assertEqual(len(json.loads(self.req("/api/history", cookie=ann)[1])), 1)       # the adopted row
+        rid = json.loads(self.req("/api/history", {"request": {"state": "x"}, "response": {}}, ann)[1])["id"]
+        self.assertEqual(self.req("/api/history", {"request": {"state": "y"}, "response": {}}, ann, x=False)[0], 403)   # no CSRF header
+        bob = self.req("/api/auth/login", {"name": "bob", "password": "another long password"})[2]["Set-Cookie"].split(";")[0]
+        self.assertEqual(json.loads(self.req("/api/history", cookie=bob)[1]), [])            # bob sees none of ann's
+        self.assertEqual(self.req(f"/api/history/{rid}", cookie=bob)[0], 404)
+        self.assertEqual(self.req(f"/api/history/{rid}", cookie=bob, method="DELETE")[0], 200)
+        self.assertEqual(self.req(f"/api/history/{rid}", cookie=ann)[0], 200)                # bob's delete did nothing
+        self.assertEqual(self.req("/api/history", cookie=bob, method="DELETE")[0], 200)
+        self.assertEqual(len(json.loads(self.req("/api/history", cookie=ann)[1])), 2)        # nor did clearing his own
+        self.assertEqual(json.loads(self.req("/api/auth/me", cookie=ann)[1])["user"]["name"], "ann")
+        self.assertEqual(self.req("/api/auth/password", {"old": "wrong wrong wrong", "new": "brand new long pass"}, ann)[0], 403)
+        self.assertEqual(self.req("/api/auth/password", {"old": "correct horse battery", "new": "short"}, ann)[0], 400)
+        self.assertEqual(self.req("/api/auth/password", {"old": "correct horse battery", "new": "brand new long pass"}, ann)[0], 200)
+        self.assertEqual(self.req("/api/history", cookie=ann)[0], 200)                       # this session survives
+        self.a.set_password("ann", "yet another long pass")                                   # a reset signs everything out
+        self.assertEqual(self.req("/api/history", cookie=ann)[0], 401)
+        self.req("/api/auth/logout", {}, bob)
+        self.assertEqual(self.req("/api/history", cookie=bob)[0], 401)
+
+    def test_forged_cookie_and_backoff(self):
+        self.a.add("carl", "carl has a long password") if "carl" not in [u["name"] for u in self.a.users()] else None
+        self.assertEqual(self.req("/api/history", cookie="dui=" + "a" * 43)[0], 401)
+        for _ in range(server.accounts.FREE_FAILS + 1):
+            self.req("/api/auth/login", {"name": "carl", "password": "wrong wrong wrong"})
+        st, _, hd = self.req("/api/auth/login", {"name": "carl", "password": "carl has a long password"})
+        self.assertEqual(st, 429)                                                            # even the right password waits
+        self.assertIn("Retry-After", hd)
+
+    def test_password_rules(self):
+        with self.assertRaises(ValueError):
+            self.a.add("dave", "short")
+        with self.assertRaises(ValueError):
+            self.a.add("Bad Name!", "long enough password")
+
+
 if __name__ == "__main__":
     unittest.main()

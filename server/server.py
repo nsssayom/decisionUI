@@ -22,9 +22,10 @@ browser (added in its Endpoints dialog); then this server only hosts the static 
 --search URL                        a SearXNG instance with the JSON format enabled
 --db FILE                           history database (default ~/.local/share/decisionui/history.db; `--db ''` turns history off)
 """
-import argparse, html.parser, http.client, ipaddress, json, mimetypes, os, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
+import argparse, html.parser, http.client, http.cookies, ipaddress, json, mimetypes, os, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import auth as accounts
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 WEB = Path(os.environ.get("DECISIONUI_DIST") or Path(__file__).resolve().parent.parent / "dist")
@@ -200,24 +201,27 @@ def db():
     con.execute("""CREATE TABLE IF NOT EXISTS runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER NOT NULL, endpoint TEXT, model TEXT, ms INTEGER,
         title TEXT, brief TEXT, media_cut INTEGER DEFAULT 0, request TEXT NOT NULL, response TEXT NOT NULL)""")
+    if "user_id" not in {r[1] for r in con.execute("PRAGMA table_info(runs)")}:      # rows made before accounts belong to user 0
+        con.execute("ALTER TABLE runs ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
+        con.execute("CREATE INDEX IF NOT EXISTS runs_user ON runs (user_id, t)")
     for rid, req in con.execute("SELECT id, request FROM runs WHERE title IN ('', 'Untitled')").fetchall():     # older rows saved without a title
         with con:
             con.execute("UPDATE runs SET title=? WHERE id=?", (title_of(json.loads(req)), rid))
     return con
 
 
-def history_list(q=""):
+def history_list(uid, q=""):
     with db() as con:
         like = f"%{q.replace('%', '').replace('_', '')}%"
         rows = con.execute("SELECT id, t, endpoint, model, ms, title, brief, media_cut FROM runs "
-                           "WHERE ?='%%' OR title LIKE ? OR brief LIKE ? ORDER BY t DESC, id DESC LIMIT 200", (like, like, like)).fetchall()
+                           "WHERE user_id=? AND (?='%%' OR title LIKE ? OR brief LIKE ?) ORDER BY t DESC, id DESC LIMIT 200", (uid, like, like, like)).fetchall()
     con.close()
     return [dict(r) for r in rows]
 
 
-def history_get(rid):
+def history_get(uid, rid):
     with db() as con:
-        r = con.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
+        r = con.execute("SELECT * FROM runs WHERE id=? AND user_id=?", (rid, uid)).fetchone()
     con.close()
     if not r:
         return None
@@ -226,27 +230,27 @@ def history_get(rid):
     return d
 
 
-def history_add(d):
+def history_add(uid, d):
     req, resp = d.get("request"), d.get("response")
     if not isinstance(req, dict) or not isinstance(resp, dict):
         raise ValueError("request and response must be objects")
     with db() as con:
-        cur = con.execute("INSERT INTO runs (t, endpoint, model, ms, title, brief, media_cut, request, response) VALUES (?,?,?,?,?,?,?,?,?)",
-                          (int(d.get("t") or time.time() * 1000), str(d.get("endpoint") or "")[:200], str(d.get("model") or "")[:200],
+        cur = con.execute("INSERT INTO runs (user_id, t, endpoint, model, ms, title, brief, media_cut, request, response) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          (uid, int(d.get("t") or time.time() * 1000), str(d.get("endpoint") or "")[:200], str(d.get("model") or "")[:200],
                            int(d.get("ms") or 0), str(d.get("title") or "")[:300], str(d.get("brief") or "")[:300], int(bool(d.get("mediaCut"))),
                            json.dumps(req), json.dumps(resp)))
-        con.execute("DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY t DESC, id DESC LIMIT ?)", (HISTORY_KEEP,))
+        con.execute("DELETE FROM runs WHERE user_id=? AND id NOT IN (SELECT id FROM runs WHERE user_id=? ORDER BY t DESC, id DESC LIMIT ?)", (uid, uid, HISTORY_KEEP))
         rid = cur.lastrowid
     con.close()
     return rid
 
 
-def history_delete(rid=None):
+def history_delete(uid, rid=None):
     con = db()
     with con:
-        con.execute("DELETE FROM runs WHERE id=?", (rid,)) if rid is not None else con.execute("DELETE FROM runs")
+        con.execute("DELETE FROM runs WHERE id=? AND user_id=?", (rid, uid)) if rid is not None else con.execute("DELETE FROM runs WHERE user_id=?", (uid,))
     if rid is None:
-        con.execute("VACUUM")                     # give the space of a cleared history back
+        con.execute("VACUUM")                     # give the space of a cleared history back (it keeps everyone's rows)
     con.close()
 
 
@@ -278,11 +282,98 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps({"error": {"message": msg}}))
 
     def _same_site(self):
-        """Loopback host + no foreign Origin: blocks DNS rebinding and cross-site requests against proxied keys."""
+        """Known host + no foreign Origin: blocks DNS rebinding and cross-site requests against proxied keys.
+        Known = loopback, or the --public-origin host (whose Origin must then match exactly), or anything with --allow-any-host."""
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
         origin = self.headers.get("Origin")
+        po = getattr(self.server, "public_origin", None)
+        if po and host == urlsplit(po).hostname:
+            return origin is None or origin == po
         ok_host = host in ("127.0.0.1", "localhost", "::1") or self.server.allow_any_host
         return ok_host and (origin is None or urlsplit(origin).hostname == host)
+
+    # -- accounts
+    def _cookie_name(self):
+        return "__Host-dui" if (getattr(self.server, "public_origin", None) or "").startswith("https://") else "dui"
+
+    def _token(self):
+        jar = http.cookies.SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie") or "")
+        except http.cookies.CookieError:
+            return None
+        m = jar.get(self._cookie_name())
+        return m.value if m else None
+
+    def _ip(self):
+        ip = self.client_address[0]
+        hdr = getattr(self.server, "client_ip_header", None)
+        if hdr and ip in ("127.0.0.1", "::1"):                  # only a proxy on this machine may say who the client is
+            try:
+                return str(ipaddress.ip_address((self.headers.get(hdr) or "").strip()))
+            except ValueError:
+                pass
+        return ip
+
+    def _set_cookie(self, token, max_age):
+        secure = "; Secure" if self._cookie_name().startswith("__Host-") else ""
+        return {"Set-Cookie": f"{self._cookie_name()}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"}
+
+    def _who(self):
+        """The signed-in user, {'id': 0} when accounts are off, or None (a 401 has been sent)."""
+        a = getattr(self.server, "auth", None)
+        if not a or not a.enabled():
+            return {"id": 0, "name": "", "role": "admin", "token": None}
+        if self.command not in ("GET", "HEAD") and self.headers.get("X-DUI") != "1":    # a cross-site page can't add this header
+            self._err(403, "forbidden")
+            return None
+        u = a.session(self._token())
+        if not u:
+            self._err(401, "sign in required")
+        return u
+
+    def _auth_routes(self, method, path):
+        a = getattr(self.server, "auth", None)
+        if not a:
+            return self._err(404, "not found")
+        on = a.enabled()
+        if path == "/api/auth/me" and method == "GET":
+            u = a.session(self._token()) if on else None
+            return self._send(200, json.dumps({"auth": on, "user": {"name": u["name"], "role": u["role"]} if u else None}))
+        if self.headers.get("X-DUI") != "1":
+            return self._err(403, "forbidden")
+        n = int(self.headers.get("Content-Length") or 0)
+        if method != "POST" or not 0 < n <= 4096:
+            return self._err(400, "bad request")
+        try:
+            body = json.loads(self.rfile.read(n))
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            return self._err(400, "bad request")
+        if path == "/api/auth/login":
+            try:
+                token, u = a.login(body.get("name"), body.get("password"), self._ip())
+            except PermissionError as e:
+                return self._err(401, str(e))
+            except RuntimeError as e:
+                return self._send(429, json.dumps({"error": {"message": f"too many attempts; try again in {e} s"}}), extra={"Retry-After": str(e)})
+            return self._send(200, json.dumps({"user": {"name": u["name"], "role": u["role"]}}), extra=self._set_cookie(token, accounts.ABSOLUTE))
+        u = a.session(self._token())
+        if not u:
+            return self._err(401, "sign in required")
+        if path == "/api/auth/logout":
+            a.logout(self._token())
+            return self._send(200, '{"ok":true}', extra=self._set_cookie("", 0))
+        if path == "/api/auth/password":
+            try:
+                a.change_password(u, str(body.get("old") or ""), str(body.get("new") or ""))
+            except PermissionError as e:
+                return self._err(403, str(e))
+            except ValueError as e:
+                return self._err(400, str(e))
+            return self._send(200, '{"ok":true}')
+        return self._err(404, "not found")
 
     # -- routes
     def do_HEAD(self):
@@ -294,6 +385,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self._same_site():
             return self._err(403, "forbidden")
         path = urlsplit(self.path).path
+        if path.startswith("/api/auth/"):
+            return self._auth_routes("GET", path)
+        user = None
+        if path == "/api/tools" or path in ("/tools/search", "/tools/read", "/api/endpoints") or path.startswith(("/proxy/", "/api/history")):
+            user = self._who()
+            if not user:
+                return
         if path == "/api/tools":
             return self._send(200, json.dumps({"convert": True, "convertAll": bool(TOOLS["docs"]), "search": bool(TOOLS["search"]), "read": True, "history": bool(HISTORY["db"])}))
         if path == "/tools/search":
@@ -305,7 +403,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/proxy/"):
             return self._proxy("GET")
         if path.startswith("/api/history"):
-            return self._history("GET", path)
+            return self._history("GET", path, user)
         rel = "index.html" if path in ("/", "") else path.lstrip("/")
         f = (WEB / rel).resolve()
         if WEB not in f.parents or not f.is_file():
@@ -318,12 +416,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._same_site():
             return self._err(403, "forbidden")
-        if urlsplit(self.path).path == "/tools/convert":
-            return self._convert()
-        if urlsplit(self.path).path.startswith("/proxy/"):
+        path = urlsplit(self.path).path
+        if path.startswith("/api/auth/"):
+            return self._auth_routes("POST", path)
+        if path in ("/tools/convert", "/api/history") or path.startswith("/proxy/"):
+            user = self._who()
+            if not user:
+                return
+            if path == "/tools/convert":
+                return self._convert()
+            if path == "/api/history":
+                return self._history("POST", path, user)
             return self._proxy("POST")
-        if urlsplit(self.path).path == "/api/history":
-            return self._history("POST", "/api/history")
         self._err(404, "not found")
 
     def do_DELETE(self):
@@ -331,10 +435,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(403, "forbidden")
         path = urlsplit(self.path).path
         if path.startswith("/api/history"):
-            return self._history("DELETE", path)
+            user = self._who()
+            if not user:
+                return
+            return self._history("DELETE", path, user)
         self._err(404, "not found")
 
-    def _history(self, method, path):
+    def _history(self, method, path, user):
         if not HISTORY["db"]:
             return self._err(501, "history is off (start the server with --db FILE)")
         rid = path[len("/api/history"):].strip("/")
@@ -343,16 +450,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if method == "GET" and not rid:
                 from urllib.parse import parse_qs
-                return self._send(200, json.dumps(history_list((parse_qs(urlsplit(self.path).query).get("q") or [""])[0].strip())))
+                return self._send(200, json.dumps(history_list(user["id"], (parse_qs(urlsplit(self.path).query).get("q") or [""])[0].strip())))
             if method == "GET":
-                row = history_get(int(rid))
+                row = history_get(user["id"], int(rid))
                 return self._send(200, json.dumps(row)) if row else self._err(404, "not found")
             if method == "POST":
                 n = int(self.headers.get("Content-Length") or 0)
                 if n <= 0 or n > MAX_ROW:
                     return self._err(413, "bad body size")
-                return self._send(200, json.dumps({"id": history_add(json.loads(self.rfile.read(n)))}))
-            history_delete(int(rid) if rid else None)
+                return self._send(200, json.dumps({"id": history_add(user["id"], json.loads(self.rfile.read(n)))}))
+            history_delete(user["id"], int(rid) if rid else None)
             return self._send(200, '{"ok":true}')
         except (ValueError, json.JSONDecodeError) as e:
             return self._err(400, str(e))
@@ -452,6 +559,9 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     allow_any_host = False
     daemon_threads = True
+    auth = None                 # accounts.Auth once a database is configured
+    public_origin = None        # https://host the browser uses, when behind a proxy
+    client_ip_header = None
 
 
 def main(argv=None):
@@ -466,7 +576,18 @@ def main(argv=None):
     ap.add_argument("--db", default=os.environ.get("DECISIONUI_DB", str(Path.home() / ".local/share/decisionui/history.db")),
                     metavar="FILE", help="history database ('' turns history off)")
     ap.add_argument("--allow-any-host", action="store_true", help="accept non-loopback Host headers (when you bind a LAN address)")
-    a = ap.parse_args(argv)
+    ap.add_argument("--public-origin", metavar="URL", help="the https://host users reach this at behind a proxy: its Origin is trusted, session cookies become Secure")
+    ap.add_argument("--client-ip-header", metavar="NAME", help="header a proxy on this machine sets to the real client address (used for login throttling)")
+    ap.add_argument("user", nargs="*", help="account management: user add NAME [--admin] | passwd NAME | rm NAME | disable NAME | enable NAME | list | logout-all")
+    a, rest = ap.parse_known_args(argv)
+    if a.user and a.user[0] == "user":
+        if not a.db:
+            sys.exit("accounts need a database (--db FILE)")
+        HISTORY["db"] = a.db
+        db().close()                                       # makes sure the tables exist
+        return accounts.cli(accounts.Auth(a.db), a.user[1:] + rest)
+    if a.user or rest:
+        ap.error(f"unrecognized arguments: {' '.join(a.user + rest)}")
     keys = dict(k.split("=", 1) for k in a.key)
     for e in a.endpoint:
         name, url = e.split("=", 1)
@@ -475,9 +596,14 @@ def main(argv=None):
     TOOLS.update(docs=a.docs, docs_key=load_key(a.docs_key), search=a.search)
     srv = Server((a.host, a.port), Handler)
     srv.allow_any_host = a.allow_any_host
+    srv.public_origin = a.public_origin.rstrip("/") if a.public_origin else None
+    srv.client_ip_header = a.client_ip_header
+    if HISTORY["db"]:
+        db().close()
+        srv.auth = accounts.Auth(HISTORY["db"])
     print(f"decisionUI on http://{a.host}:{a.port}  endpoints: {', '.join(ENDPOINTS) or 'none (direct mode only)'}"
           f" · convert: {'docs' if TOOLS['docs'] else 'text only'} · search: {'on' if TOOLS['search'] else 'off'}"
-          f" · history: {HISTORY['db'] or 'off'}", flush=True)
+          f" · history: {HISTORY['db'] or 'off'} · accounts: {'on' if srv.auth and srv.auth.enabled() else 'off'}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
