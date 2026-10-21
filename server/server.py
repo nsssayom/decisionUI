@@ -25,6 +25,7 @@ browser (added in its Endpoints dialog); then this server only hosts the static 
 import argparse, html.parser, http.client, http.cookies, ipaddress, json, mimetypes, os, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))      # python -I (isolated) does not add the script's folder
 import auth as accounts
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
