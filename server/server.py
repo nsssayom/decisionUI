@@ -130,26 +130,46 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)     # SNI and certificate check use the name
 
 
+EGRESS = {"proxy": None}                 # (host, port) of a forward proxy that does the address checks (--egress-proxy)
+
+
 def fetch_public(url, limit=MAX_FILE, timeout=25, hops=5):
     """GET a public http(s) URL. Every hop (the first request and each redirect) resolves the name once, checks the
-    addresses, and connects to the one it checked."""
+    addresses, and connects to the one it checked. With --egress-proxy the proxy does exactly that (this process may not
+    even have a network of its own), and only the syntax is checked here."""
     for _ in range(hops + 1):
         u = urlsplit(url)
         if u.scheme not in ("http", "https") or not u.hostname:
             raise ValueError("only public http(s) URLs can be read")
         port = u.port or (443 if u.scheme == "https" else 80)
-        ips = public_ips(u.hostname, port)
-        if not ips:
-            raise ValueError("only public http(s) URLs can be read")
-        conn = (_PinnedHTTPS if u.scheme == "https" else _PinnedHTTP)(u.hostname, port, timeout=timeout)
-        conn.ip = ips[0]
+        target = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        if EGRESS["proxy"]:
+            ph, pp = EGRESS["proxy"]
+            if u.scheme == "https":
+                conn = http.client.HTTPSConnection(ph, pp, timeout=timeout)
+                conn.set_tunnel(u.hostname, port)                  # CONNECT through the proxy, then TLS to the real name
+            else:
+                conn, target = http.client.HTTPConnection(ph, pp, timeout=timeout), url
+        else:
+            ips = public_ips(u.hostname, port)
+            if not ips:
+                raise ValueError("only public http(s) URLs can be read")
+            conn = (_PinnedHTTPS if u.scheme == "https" else _PinnedHTTP)(u.hostname, port, timeout=timeout)
+            conn.ip = ips[0]
         try:
-            conn.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""),
-                         headers={"User-Agent": "Mozilla/5.0 (decisionUI)", "Accept": "*/*", "Accept-Encoding": "identity"})
+            try:
+                conn.request("GET", target,
+                             headers={"User-Agent": "Mozilla/5.0 (decisionUI)", "Accept": "*/*", "Accept-Encoding": "identity"})
+            except OSError as e:
+                if EGRESS["proxy"] and "Tunnel connection failed: 403" in str(e):
+                    raise ValueError("only public http(s) URLs can be read")           # the proxy refused the address
+                raise
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308) and r.getheader("Location"):
                 url = urljoin(url, r.getheader("Location"))
                 continue
+            if EGRESS["proxy"] and r.status == 403 and not r.getheader("Content-Type"):
+                raise ValueError("only public http(s) URLs can be read")          # the proxy refused the address
             if r.status >= 400:
                 raise ValueError(f"the page answered HTTP {r.status}")
             data = r.read(limit + 1)
@@ -605,6 +625,7 @@ def main(argv=None):
     ap.add_argument("--allow-any-host", action="store_true", help="accept non-loopback Host headers (when you bind a LAN address)")
     ap.add_argument("--public-origin", metavar="URL", help="the https://host users reach this at behind a proxy: its Origin is trusted, session cookies become Secure")
     ap.add_argument("--client-ip-header", metavar="NAME", help="header a proxy on this machine sets to the real client address (used for login throttling)")
+    ap.add_argument("--egress-proxy", metavar="HOST:PORT", help="fetch web pages through this forward proxy (it must refuse private addresses)")
     ap.add_argument("--oidc-issuer", metavar="URL", help="sign in through this OpenID Connect provider (needs --public-origin and --db)")
     ap.add_argument("--oidc-internal", metavar="URL", help="where this server reaches the provider, when different from the issuer (same machine)")
     ap.add_argument("--oidc-client-id", metavar="ID")
@@ -626,6 +647,9 @@ def main(argv=None):
         name, url = e.split("=", 1)
         ENDPOINTS[name] = {"url": url.rstrip("/"), "key": load_key(keys.get(name))}
     HISTORY["db"] = a.db or None
+    if a.egress_proxy:
+        h, _, pt = a.egress_proxy.rpartition(":")
+        EGRESS["proxy"] = (h, int(pt))
     TOOLS.update(docs=a.docs, docs_key=load_key(a.docs_key), search=a.search)
     srv = Server((a.host, a.port), Handler)
     srv.allow_any_host = a.allow_any_host
