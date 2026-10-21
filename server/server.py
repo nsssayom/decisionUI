@@ -22,11 +22,13 @@ browser (added in its Endpoints dialog); then this server only hosts the static 
 --search URL                        a SearXNG instance with the JSON format enabled
 --db FILE                           history database (default ~/.local/share/decisionui/history.db; `--db ''` turns history off)
 """
-import argparse, html.parser, http.client, http.cookies, ipaddress, json, mimetypes, os, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
+import argparse, html, html.parser, http.client, http.cookies, ipaddress, json, mimetypes, os, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))      # python -I (isolated) does not add the script's folder
 import auth as accounts
+import oidc as oidc_mod
+import urllib.parse
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 WEB = Path(os.environ.get("DECISIONUI_DIST") or Path(__file__).resolve().parent.parent / "dist")
@@ -318,7 +320,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _set_cookie(self, token, max_age):
         secure = "; Secure" if self._cookie_name().startswith("__Host-") else ""
-        return {"Set-Cookie": f"{self._cookie_name()}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"}
+        same = "Lax" if getattr(self.server, "oidc", None) else "Strict"      # Lax: the return from the identity provider is a cross-site navigation
+        return {"Set-Cookie": f"{self._cookie_name()}={token}; Path=/; HttpOnly; SameSite={same}; Max-Age={max_age}{secure}"}
 
     def _who(self):
         """The signed-in user, {'id': 0} when accounts are off, or None (a 401 has been sent)."""
@@ -333,6 +336,25 @@ class Handler(BaseHTTPRequestHandler):
             self._err(401, "sign in required")
         return u
 
+    def _sso_routes(self, path):
+        o, a = self.server.oidc, self.server.auth
+        q = urllib.parse.parse_qs(urlsplit(self.path).query)
+        try:
+            if path == "/auth/login":
+                return self._send(302, b"", extra={"Location": o.begin((q.get("next") or ["/"])[0], (q.get("step_up") or [""])[0] == "1")})
+            if path == "/auth/callback":
+                if q.get("error") or not q.get("code"):
+                    raise oidc_mod.OIDCError("sign-in was cancelled")
+                claims, nxt = o.finish(q["code"][0], (q.get("state") or [""])[0])
+                admin = self.server.oidc_admin_group in (claims.get("groups") or []) if self.server.oidc_admin_group else False
+                u = a.upsert_sso(claims["sub"], claims.get("preferred_username") or claims.get("name"), claims.get("name"), admin)
+                return self._send(302, b"", extra={"Location": nxt, **self._set_cookie(a.create_session(u["id"]), a.absolute)})
+        except oidc_mod.OIDCError as e:
+            return self._send(403, f"<!doctype html><meta charset=utf-8><title>Sign-in</title><p>{html.escape(str(e))}. <a href='/'>Back</a>", "text/html; charset=utf-8")
+        except Exception as e:
+            return self._err(502, f"the identity provider could not be reached ({type(e).__name__})")
+        return self._err(404, "not found")
+
     def _auth_routes(self, method, path):
         a = getattr(self.server, "auth", None)
         if not a:
@@ -340,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
         on = a.enabled()
         if path == "/api/auth/me" and method == "GET":
             u = a.session(self._token()) if on else None
-            return self._send(200, json.dumps({"auth": on, "user": {"name": u["name"], "role": u["role"]} if u else None}))
+            return self._send(200, json.dumps({"auth": on, "sso": bool(getattr(self.server, "oidc", None)), "user": {"name": u["name"], "role": u["role"]} if u else None}))
         if self.headers.get("X-DUI") != "1":
             return self._err(403, "forbidden")
         n = int(self.headers.get("Content-Length") or 0)
@@ -386,6 +408,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._same_site():
             return self._err(403, "forbidden")
         path = urlsplit(self.path).path
+        if path.startswith("/auth/") and getattr(self.server, "oidc", None):
+            return self._sso_routes(path)
         if path.startswith("/api/auth/"):
             return self._auth_routes("GET", path)
         user = None
@@ -561,6 +585,8 @@ class Server(ThreadingHTTPServer):
     allow_any_host = False
     daemon_threads = True
     auth = None                 # accounts.Auth once a database is configured
+    oidc = None                 # oidc.OIDC when an identity provider signs people in
+    oidc_admin_group = None
     public_origin = None        # https://host the browser uses, when behind a proxy
     client_ip_header = None
 
@@ -579,6 +605,12 @@ def main(argv=None):
     ap.add_argument("--allow-any-host", action="store_true", help="accept non-loopback Host headers (when you bind a LAN address)")
     ap.add_argument("--public-origin", metavar="URL", help="the https://host users reach this at behind a proxy: its Origin is trusted, session cookies become Secure")
     ap.add_argument("--client-ip-header", metavar="NAME", help="header a proxy on this machine sets to the real client address (used for login throttling)")
+    ap.add_argument("--oidc-issuer", metavar="URL", help="sign in through this OpenID Connect provider (needs --public-origin and --db)")
+    ap.add_argument("--oidc-internal", metavar="URL", help="where this server reaches the provider, when different from the issuer (same machine)")
+    ap.add_argument("--oidc-client-id", metavar="ID")
+    ap.add_argument("--oidc-client-secret", metavar="SECRET|@FILE")
+    ap.add_argument("--oidc-groups", metavar="A,B", help="groups allowed in (default: any signed-in user)")
+    ap.add_argument("--oidc-admin-group", metavar="NAME", help="members get the admin role")
     ap.add_argument("user", nargs="*", help="account management: user add NAME [--admin] | passwd NAME | rm NAME | disable NAME | enable NAME | list | logout-all")
     a, rest = ap.parse_known_args(argv)
     if a.user and a.user[0] == "user":
@@ -602,6 +634,14 @@ def main(argv=None):
     if HISTORY["db"]:
         db().close()
         srv.auth = accounts.Auth(HISTORY["db"])
+    if a.oidc_issuer:
+        if not (srv.auth and srv.public_origin and a.oidc_client_id and a.oidc_client_secret):
+            sys.exit("--oidc-issuer needs --db, --public-origin, --oidc-client-id and --oidc-client-secret")
+        srv.auth.sso = True
+        srv.auth.idle, srv.auth.absolute = 3600, 2 * 3600
+        srv.oidc_admin_group = a.oidc_admin_group
+        srv.oidc = oidc_mod.OIDC(a.oidc_issuer, a.oidc_client_id, load_key(a.oidc_client_secret), srv.public_origin + "/auth/callback",
+                                 internal=a.oidc_internal, groups=[g for g in (a.oidc_groups or "").split(",") if g])
     print(f"decisionUI on http://{a.host}:{a.port}  endpoints: {', '.join(ENDPOINTS) or 'none (direct mode only)'}"
           f" · convert: {'docs' if TOOLS['docs'] else 'text only'} · search: {'on' if TOOLS['search'] else 'off'}"
           f" · history: {HISTORY['db'] or 'off'} · accounts: {'on' if srv.auth and srv.auth.enabled() else 'off'}", flush=True)

@@ -56,12 +56,17 @@ def check_password(password):
 class Auth:
     def __init__(self, path):
         self.path = path
+        self.sso = False                # True when an identity provider signs people in (see oidc.py)
+        self.idle, self.absolute = IDLE, ABSOLUTE     # shorter with SSO: a suspended person is cut off at the next sign-in
         self.fails = {}                 # key -> [count, blocked_until]
         self.lock = threading.Lock()
         with self.con() as c:
             c.execute("""CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, pw TEXT NOT NULL,
                 role TEXT NOT NULL DEFAULT 'user', created INTEGER NOT NULL, disabled INTEGER NOT NULL DEFAULT 0)""")
+            if "sub" not in {r[1] for r in c.execute("PRAGMA table_info(users)")}:       # accounts that come from an identity provider
+                c.execute("ALTER TABLE users ADD COLUMN sub TEXT")
+                c.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_sub ON users (sub) WHERE sub IS NOT NULL")
             c.execute("""CREATE TABLE IF NOT EXISTS sessions (
                 token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 created INTEGER NOT NULL, seen INTEGER NOT NULL)""")
@@ -73,6 +78,8 @@ class Auth:
         return c
 
     def enabled(self):
+        if self.sso:
+            return True
         c = self.con()
         try:
             return c.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
@@ -148,6 +155,40 @@ class Auth:
         finally:
             c.close()
 
+    # -- single sign-on
+    def upsert_sso(self, sub, username, name, admin):
+        """The local account behind an identity-provider user (created on first sign-in; its level follows the provider)."""
+        uname = (username or sub)[:64].lower()
+        role = "admin" if admin else "user"
+        c = self.con()
+        try:
+            with c:
+                row = c.execute("SELECT id FROM users WHERE sub=?", (sub,)).fetchone()
+                if row:
+                    c.execute("UPDATE users SET role=? WHERE id=?", (role, row["id"]))
+                    uid = row["id"]
+                else:
+                    taken = c.execute("SELECT 1 FROM users WHERE name=?", (uname,)).fetchone()
+                    uname = f"{uname}~{sub[:6]}" if taken else uname
+                    first = c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+                    uid = c.execute("INSERT INTO users (name, pw, role, created, sub) VALUES (?,?,?,?,?)", (uname, "!", role, int(time.time()), sub)).lastrowid
+                    if first and self._has_runs(c):
+                        c.execute("UPDATE runs SET user_id=? WHERE user_id=0", (uid,))
+            return {"id": uid, "name": uname, "role": role}
+        finally:
+            c.close()
+
+    def create_session(self, user_id):
+        token, now = secrets.token_urlsafe(32), int(time.time())
+        c = self.con()
+        try:
+            with c:
+                c.execute("INSERT INTO sessions (token, user_id, created, seen) VALUES (?,?,?,?)", (_sha(token), user_id, now, now))
+                c.execute("DELETE FROM sessions WHERE created < ? OR seen < ?", (now - self.absolute, now - self.idle))
+        finally:
+            c.close()
+        return token
+
     # -- login
     def _delay(self, key):
         with self.lock:
@@ -184,7 +225,7 @@ class Auth:
             now = int(time.time())
             with c:
                 c.execute("INSERT INTO sessions (token, user_id, created, seen) VALUES (?,?,?,?)", (_sha(token), row["id"], now, now))
-                c.execute("DELETE FROM sessions WHERE created < ? OR seen < ?", (now - ABSOLUTE, now - IDLE))
+                c.execute("DELETE FROM sessions WHERE created < ? OR seen < ?", (now - self.absolute, now - self.idle))
             return token, {"id": row["id"], "name": row["name"], "role": row["role"]}
         finally:
             c.close()
@@ -198,7 +239,7 @@ class Auth:
         try:
             row = c.execute("""SELECT u.id, u.name, u.role, u.disabled, s.created, s.seen FROM sessions s
                                JOIN users u ON u.id=s.user_id WHERE s.token=?""", (h,)).fetchone()
-            if not row or row["disabled"] or now - row["created"] > ABSOLUTE or now - row["seen"] > IDLE:
+            if not row or row["disabled"] or now - row["created"] > self.absolute or now - row["seen"] > self.idle:
                 if row:
                     with c:
                         c.execute("DELETE FROM sessions WHERE token=?", (h,))
