@@ -15,6 +15,8 @@ export type LoginResult = { ok: true } | { ok: false; kind: 'wrong' | 'throttled
 export type ChangeResult = { ok: true } | { ok: false; message: string };
 
 export const MIN_PASSWORD = 12;
+const SIGNED_OUT = 'dui-signed-out';
+const TRIED = 'dui-sso-tried';
 
 /** Reads /api/auth/me. Anything that isn't that answer (static hosting, an older server, no network) means accounts are off. */
 export function parseMe(j: unknown): Me | null {
@@ -116,7 +118,29 @@ class Session {
 
   /** Built-in accounts go through the form; with SSO this is a full-page trip to the identity provider and back. */
   ssoLogin(): void {
+    try { sessionStorage.removeItem(SIGNED_OUT); } catch { /* storage can be blocked */ }   // a click means "yes, sign me in"
+    this.goSso();
+  }
+
+  private goSso(): void {
     location.assign(`/auth/login?next=${encodeURIComponent(location.pathname + location.search + location.hash)}`);
+  }
+
+  /**
+   * With SSO and nobody signed in, go straight to the identity provider (which sends you straight back if you are already signed in there).
+   * Not after an explicit sign-out, and not twice within 30 s, so a failed round trip shows the button instead of looping.
+   */
+  autoSignIn(now = Date.now()): boolean {
+    if (!this.sso || !this.gated) return false;
+    try {
+      if (sessionStorage.getItem(SIGNED_OUT)) return false;
+      if (now - Number(sessionStorage.getItem(TRIED) ?? 0) < 30_000) return false;
+      sessionStorage.setItem(TRIED, String(now));
+    } catch {
+      return false; // without storage there is no loop guard, so stay on the button
+    }
+    this.goSso();
+    return true;
   }
 
   async logout(): Promise<void> {
@@ -128,6 +152,7 @@ class Session {
     this.user = null;
     this.lastName = ''; // an explicit sign-out leaves nothing prefilled
     this.phase = 'out';
+    try { sessionStorage.setItem(SIGNED_OUT, '1'); } catch { /* storage can be blocked */ }          // and does not sign straight back in
   }
 
   async changePassword(oldPw: string, newPw: string): Promise<ChangeResult> {

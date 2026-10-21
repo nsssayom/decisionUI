@@ -155,3 +155,47 @@ describe('throttle countdown', () => {
     expect(retryAfterSeconds('garbage')).toBe(30);
   });
 });
+
+describe('automatic single sign-on', () => {
+  let store: Record<string, string>;
+  let assign: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    store = {};
+    assign = vi.fn();
+    vi.stubGlobal('sessionStorage', { getItem: (k: string) => store[k] ?? null, setItem: (k: string, v: string) => (store[k] = v), removeItem: (k: string) => delete store[k] });
+    vi.stubGlobal('location', { assign, pathname: '/', search: '', hash: '' });
+    session.apply({ auth: true, sso: true, user: null });
+  });
+  it('goes straight to the identity provider when signed out', () => {
+    expect(session.autoSignIn(1_000_000)).toBe(true);
+    expect(assign).toHaveBeenCalledWith('/auth/login?next=%2F');
+  });
+  it('does not loop: not twice within 30 seconds', () => {
+    expect(session.autoSignIn(1_000_000)).toBe(true);
+    expect(session.autoSignIn(1_010_000)).toBe(false);
+    expect(session.autoSignIn(1_040_000)).toBe(true);
+    expect(assign).toHaveBeenCalledTimes(2);
+  });
+  it('stays on the button after an explicit sign-out, until the button is pressed', async () => {
+    fetchMock.mockResolvedValueOnce(json({ ok: true }));
+    await session.logout();
+    expect(session.autoSignIn(1_000_000)).toBe(false);
+    expect(assign).not.toHaveBeenCalled();
+    session.ssoLogin();
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(store['dui-signed-out']).toBeUndefined();
+  });
+  it('never fires for built-in accounts, accounts off, or a signed-in user', () => {
+    session.apply({ auth: true, sso: false, user: null });
+    expect(session.autoSignIn()).toBe(false);
+    session.apply({ auth: false, sso: false, user: null });
+    expect(session.autoSignIn()).toBe(false);
+    session.apply({ auth: true, sso: true, user: { name: 'a', role: 'user' } });
+    expect(session.autoSignIn()).toBe(false);
+  });
+  it('without storage there is no loop guard, so it does nothing', () => {
+    vi.stubGlobal('sessionStorage', { getItem: () => { throw new Error('blocked'); }, setItem: () => { throw new Error('blocked'); }, removeItem: () => { throw new Error('blocked'); } });
+    expect(session.autoSignIn()).toBe(false);
+  });
+});
+

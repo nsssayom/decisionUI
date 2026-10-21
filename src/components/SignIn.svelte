@@ -29,7 +29,14 @@
     return () => clearInterval(t);
   });
 
-  onMount(() => (name ? passEl : nameEl)?.focus());
+  onMount(() => {
+    if (session.sso) {
+      if (expired) app.stashDraft();       // keep what was typed across the round trip
+      session.autoSignIn();
+      return;
+    }
+    (name ? passEl : nameEl)?.focus();
+  });
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
