@@ -90,5 +90,18 @@ class T(unittest.TestCase):
             o.finish("code", "never-issued")
 
 
+class Pending(unittest.TestCase):
+    def test_a_flood_evicts_the_oldest_and_never_locks_people_out(self):
+        o = client()
+        first = o.begin("/")
+        import urllib.parse as up
+        first_state = up.parse_qs(up.urlsplit(first).query)["state"][0]
+        for _ in range(5100):
+            o.begin("/")
+        self.assertLessEqual(len(o.pending), 5000)
+        self.assertNotIn(first_state, o.pending)                       # the oldest attempt went
+        self.assertTrue(o.begin("/"))                                  # and a new one still works
+
+
 if __name__ == "__main__":
     unittest.main()

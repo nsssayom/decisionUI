@@ -394,6 +394,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             return self._err(400, "bad request")
+        if getattr(self.server, "oidc", None) and path in ("/api/auth/login", "/api/auth/password"):
+            return self._err(404, "not found")             # people sign in through the provider; leftover built-in accounts must not
         if path == "/api/auth/login":
             try:
                 token, u = a.login(body.get("name"), body.get("password"), self._ip())

@@ -140,6 +140,18 @@ class Auth:
         finally:
             c.close()
 
+    def adopt_legacy(self, name):
+        """History saved before accounts existed (user 0) goes to one named person, on purpose."""
+        c = self.con()
+        try:
+            with c:
+                row = c.execute("SELECT id FROM users WHERE name=?", (check_name(name),)).fetchone()
+                if not row:
+                    raise ValueError("no such user")
+                return c.execute("UPDATE runs SET user_id=? WHERE user_id=0", (row["id"],)).rowcount if self._has_runs(c) else 0
+        finally:
+            c.close()
+
     def users(self):
         c = self.con()
         try:
@@ -170,10 +182,8 @@ class Auth:
                 else:
                     taken = c.execute("SELECT 1 FROM users WHERE name=?", (uname,)).fetchone()
                     uname = f"{uname}~{sub[:6]}" if taken else uname
-                    first = c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
                     uid = c.execute("INSERT INTO users (name, pw, role, created, sub) VALUES (?,?,?,?,?)", (uname, "!", role, int(time.time()), sub)).lastrowid
-                    if first and self._has_runs(c):
-                        c.execute("UPDATE runs SET user_id=? WHERE user_id=0", (uid,))
+                    # history made before accounts (user 0) is not handed to whoever signs in first; `user adopt NAME` assigns it
             return {"id": uid, "name": uname, "role": role}
         finally:
             c.close()
@@ -271,7 +281,7 @@ class Auth:
 
 
 def cli(auth, argv):
-    """server.py --db FILE user add|passwd|rm|disable|enable|list|logout-all"""
+    """server.py --db FILE user add|passwd|rm|disable|enable|adopt|list|logout-all"""
     cmd = argv[0] if argv else "list"
     arg = argv[1] if len(argv) > 1 else None
 
@@ -293,6 +303,8 @@ def cli(auth, argv):
             auth.remove(arg); print("removed")
         elif cmd in ("disable", "enable") and arg:
             auth.set_disabled(arg, cmd == "disable"); print(cmd + "d")
+        elif cmd == "adopt" and arg:
+            n = auth.adopt_legacy(arg); print(f"{n} earlier run(s) now belong to {check_name(arg)}")
         elif cmd == "logout-all":
             auth.revoke_all(); print("every session is signed out")
         elif cmd == "list":

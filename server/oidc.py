@@ -67,8 +67,8 @@ class OIDC:
         now = time.time()
         with self.lock:
             self.pending = {k: v for k, v in self.pending.items() if now - v["t"] < 600}
-            if len(self.pending) > 5000:
-                raise OIDCError("too many sign-ins in progress")
+            while len(self.pending) >= 5000:                        # a flood can only push out the oldest attempts, never lock people out
+                self.pending.pop(next(iter(self.pending)))
             self.pending[state] = dict(nonce=nonce, verifier=verifier, nxt=nxt if nxt.startswith("/") and not nxt.startswith("//") else "/", t=now)
         q = dict(response_type="code", client_id=self.client_id, redirect_uri=self.redirect_uri, scope="openid profile email groups", state=state,
                  nonce=nonce, code_challenge=b64u(hashlib.sha256(verifier.encode()).digest()), code_challenge_method="S256")

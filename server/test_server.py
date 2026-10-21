@@ -237,6 +237,25 @@ class Accounts(unittest.TestCase):
         self.assertEqual(st, 429)                                                            # even the right password waits
         self.assertIn("Retry-After", hd)
 
+    def test_sso_mode_has_no_password_login_and_legacy_history_is_not_inherited(self):
+        a = server.accounts.Auth(server.HISTORY["db"])
+        a.sso = True
+        srv = serve(server.Handler, allow_any_host=False, auth=a, public_origin=None, client_ip_header=None, oidc=object(), oidc_admin_group=None)
+        base = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            self.assertEqual(call(base + "/api/auth/login", json.dumps({"name": "ann", "password": "correct horse battery"}).encode(),
+                                  {"X-DUI": "1", "Content-Type": "application/json"})[0], 404)
+            self.assertEqual(call(base + "/api/auth/password", b"{}", {"X-DUI": "1", "Content-Type": "application/json"})[0], 404)
+        finally:
+            srv.shutdown()
+        con = server.db()
+        con.execute("DELETE FROM users WHERE sub IS NOT NULL"); con.execute("INSERT INTO runs (user_id,t,title,request,response) VALUES (0,2,'legacy','{}','{}')"); con.commit(); con.close()
+        u = a.upsert_sso("sub-new", "newcomer", "New", False)
+        con = server.db()
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM runs WHERE user_id=?", (u["id"],)).fetchone()[0], 0)       # not inherited
+        con.close()
+        self.assertGreaterEqual(a.adopt_legacy("newcomer"), 1)                                                        # only on purpose
+
     def test_password_rules(self):
         with self.assertRaises(ValueError):
             self.a.add("dave", "short")
