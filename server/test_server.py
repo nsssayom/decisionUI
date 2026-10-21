@@ -138,5 +138,36 @@ class T(unittest.TestCase):
         self.assertEqual(json.loads(call(self.base + "/api/tools")[1])["history"], False)
 
 
+class SSRF(unittest.TestCase):
+    def test_non_global_addresses_refused(self):
+        for h in ("127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "100.100.100.100",
+                  "::1", "fe80::1", "fc00::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "64:ff9b::a00:1", "0.0.0.0", "224.0.0.1"):
+            self.assertEqual(server.public_ips(h), [], h)
+
+    def test_global_address_allowed(self):
+        self.assertEqual(server.public_ips("8.8.8.8"), ["8.8.8.8"])
+
+    def test_fetch_refuses_private_and_odd_schemes(self):
+        for u in ("http://100.100.100.100/", "http://127.0.0.1:1/", "http://[::ffff:7f00:1]/", "file:///etc/passwd", "ftp://8.8.8.8/"):
+            with self.assertRaises(ValueError, msg=u):
+                server.fetch_public(u)
+
+    def test_redirect_to_private_refused(self):
+        class R(server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302); self.send_header("Location", "http://100.100.100.100/"); self.end_headers()
+            def log_message(self, *a): pass
+        srv = serve(R)
+        orig = server.public_ips
+        # the test redirector itself is on loopback: allow only it, to prove the *next* hop is checked
+        server.public_ips = lambda h, port=None: ["127.0.0.1"] if port == srv.server_port else orig(h, port)
+        try:
+            with self.assertRaises(ValueError):
+                server.fetch_public(f"http://localhost:{srv.server_port}/")
+        finally:
+            server.public_ips = orig
+            srv.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

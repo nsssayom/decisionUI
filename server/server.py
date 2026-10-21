@@ -22,10 +22,10 @@ browser (added in its Endpoints dialog); then this server only hosts the static 
 --search URL                        a SearXNG instance with the JSON format enabled
 --db FILE                           history database (default ~/.local/share/decisionui/history.db; `--db ''` turns history off)
 """
-import argparse, html.parser, ipaddress, json, mimetypes, os, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
+import argparse, html.parser, http.client, ipaddress, json, mimetypes, os, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 WEB = Path(os.environ.get("DECISIONUI_DIST") or Path(__file__).resolve().parent.parent / "dist")
 MAX_BODY = 256 * 2**20                  # videos arrive as base64 data URLs
@@ -83,38 +83,78 @@ def html_to_text(raw):
     return "\n".join(out).strip()
 
 
-def public_host(host):
-    """True when every address the host resolves to is public (no loopback / private / link-local / reserved)."""
+def _unwrap(ip):
+    """The IPv4 address hidden inside an IPv4-mapped (::ffff:a.b.c.d) or NAT64 (64:ff9b::/96) address, else ip itself."""
+    if ip.version == 6:
+        if ip.ipv4_mapped:
+            return ip.ipv4_mapped
+        if ip in ipaddress.ip_network("64:ff9b::/96"):
+            return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return ip
+
+
+def public_ips(host, port=None):
+    """Every address the host resolves to, or [] when any of them is not globally routable. is_global also rejects
+    carrier-grade NAT (100.64/10, which Tailscale uses), where is_private does not."""
     try:
-        infos = socket.getaddrinfo(host, None)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
-        return False
-    for *_, sa in infos:
-        ip = ipaddress.ip_address(sa[0].split("%")[0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-            return False
-    return bool(infos)
+        return []
+    ips = [ipaddress.ip_address(sa[0].split("%")[0]) for *_, sa in infos]
+    if not ips or not all(_unwrap(ip).is_global and not ip.is_multicast for ip in ips):
+        return []
+    return [str(ip) for ip in ips]
 
 
-class _SafeRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        u = urlsplit(newurl)
-        if u.scheme not in ("http", "https") or not public_host(u.hostname or ""):
-            raise urllib.error.URLError("redirect to a non-public address refused")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+def public_host(host):
+    return bool(public_ips(host))
 
 
-def fetch_public(url, limit=MAX_FILE, timeout=25):
-    u = urlsplit(url)
-    if u.scheme not in ("http", "https") or not u.hostname or not public_host(u.hostname):
-        raise ValueError("only public http(s) URLs can be read")
-    opener = urllib.request.build_opener(_SafeRedirect)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (decisionUI)", "Accept": "*/*"})
-    with opener.open(req, timeout=timeout) as r:
-        data = r.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError("file too large")
-        return data, (r.headers.get_content_type() or "application/octet-stream"), (r.headers.get_content_charset() or "utf-8")
+class _PinnedHTTP(http.client.HTTPConnection):
+    """Connects to an address that was already checked, so a second DNS lookup can't swap in a private one."""
+    ip = None
+
+    def connect(self):
+        self.sock = socket.create_connection((self.ip, self.port), self.timeout)
+
+
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    ip = None
+
+    def connect(self):
+        sock = socket.create_connection((self.ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)     # SNI and certificate check use the name
+
+
+def fetch_public(url, limit=MAX_FILE, timeout=25, hops=5):
+    """GET a public http(s) URL. Every hop (the first request and each redirect) resolves the name once, checks the
+    addresses, and connects to the one it checked."""
+    for _ in range(hops + 1):
+        u = urlsplit(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise ValueError("only public http(s) URLs can be read")
+        port = u.port or (443 if u.scheme == "https" else 80)
+        ips = public_ips(u.hostname, port)
+        if not ips:
+            raise ValueError("only public http(s) URLs can be read")
+        conn = (_PinnedHTTPS if u.scheme == "https" else _PinnedHTTP)(u.hostname, port, timeout=timeout)
+        conn.ip = ips[0]
+        try:
+            conn.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""),
+                         headers={"User-Agent": "Mozilla/5.0 (decisionUI)", "Accept": "*/*", "Accept-Encoding": "identity"})
+            r = conn.getresponse()
+            if r.status in (301, 302, 303, 307, 308) and r.getheader("Location"):
+                url = urljoin(url, r.getheader("Location"))
+                continue
+            if r.status >= 400:
+                raise ValueError(f"the page answered HTTP {r.status}")
+            data = r.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("file too large")
+            return data, (r.headers.get_content_type() or "application/octet-stream"), (r.headers.get_content_charset() or "utf-8")
+        finally:
+            conn.close()
+    raise ValueError("too many redirects")
 
 
 def convert_bytes(data, name, mime):
