@@ -130,7 +130,54 @@ A question the server can't answer comes back as `{ "type": "…", "error": "inv
 
 - **Locally:** the quick start is enough. It listens on loopback only.
 - **Static hosting:** upload `dist/` anywhere and add endpoints in the browser. There is no file conversion, web search or shared history.
-- **Behind a reverse proxy or on a LAN:** run the server with `--allow-any-host`, and put an access check in front. decisionUI has no login, and the proxy can spend your model's key. Restrict it by network, or with an authenticating proxy.
+- **Behind a reverse proxy or on a LAN:** run the server with `--allow-any-host`, and turn on [accounts](#accounts-and-sign-in) or put an access check in front. Without either, anyone who can reach it can spend your model's key.
+
+## Accounts and sign-in
+
+Off by default: with no accounts the app opens straight away, as above. Creating the first account turns sign-in on, and then every `/api`, `/tools` and `/proxy` call needs a session. Only the app's own files and `/health` stay open, so the sign-in screen can load. History is kept per person.
+
+<p align="center">
+  <img src="docs/signin-light.png" width="380" alt="The sign-in screen">
+</p>
+
+**Built-in accounts.** Create them on the machine that runs the server; visitors can't sign themselves up:
+
+```sh
+python3 server/server.py --db history.db user add ann --admin     # asks for a password (12+ characters)
+python3 server/server.py --db history.db user add bob
+python3 server/server.py --db history.db user list                # also: passwd, rm, disable, enable, logout-all
+python3 server/server.py --db history.db                          # then start it as usual
+```
+
+Accounts live in the `--db` file, so the server needs a history database (not `--db ''`). Passwords are stored hashed (scrypt), sessions are an HttpOnly cookie, and repeated wrong passwords make the next attempt wait longer. Signed-in people can change their own password from the menu at the top right. Runs saved before the first account existed go to the first account.
+
+**Behind a proxy.** Give the server the address people actually use, and, if the proxy runs on the same machine, the header it sets with the real client address (used to throttle logins per client):
+
+```sh
+python3 server/server.py --db history.db --allow-any-host \
+  --public-origin https://decisions.example.com --client-ip-header X-Real-IP
+```
+
+`--public-origin` makes the session cookie `Secure` and tells the server to trust that origin for requests. Set it whenever the app is reached through a proxy or over https.
+
+**Single sign-on (OpenID Connect).** Instead of passwords, sign in through an identity provider such as Pocket ID, Authelia or Keycloak. Register decisionUI there as a client with the redirect URL `https://decisions.example.com/auth/callback`, then:
+
+```sh
+python3 server/server.py --db history.db --allow-any-host \
+  --public-origin https://decisions.example.com \
+  --oidc-issuer https://id.example.com \
+  --oidc-client-id decisionui --oidc-client-secret @/path/to/secret \
+  --oidc-groups decisions --oidc-admin-group admins
+```
+
+The sign-in screen then shows a single "Sign in" button. `--oidc-groups` limits who may enter (default: anyone the provider signs in), `--oidc-admin-group` marks admins, and `--oidc-internal URL` is where the server reaches the provider when that differs from the public issuer. The app has no password form or password change in this mode.
+
+| | Protects | Doesn't |
+|---|---|---|
+| Built-in or SSO | The API, the tools, the model proxy and everyone's history, per person | The static app files, `/health` |
+| Neither | Nothing: anyone who can reach the port can use your endpoints | |
+
+Every write from the app carries an `X-DUI: 1` header, which a page on another site can't add. If your own scripts call the API of a server with accounts on, they need a session cookie and that header on POST and DELETE.
 
 ## Development
 
@@ -171,7 +218,7 @@ Vite, Svelte 5 and TypeScript, with no runtime dependencies. CI runs the type ch
 - The server binds to loopback, refuses requests from other origins and hosts, and forwards only to the endpoints you configure, and only for `/v1/systemone`, `/v1/models` and `/health`.
 - API keys given to the server never reach the browser. Keys entered in the browser stay in its `localStorage`.
 - The page reader and web search refuse private and loopback addresses, including after redirects.
-- There is no authentication. Don't expose it to an untrusted network (see [Deploying](#deploying)).
+- Authentication is off until you create an account (see [Accounts and sign-in](#accounts-and-sign-in)). Until then, don't expose it to an untrusted network.
 - History holds your inputs in plain text in the SQLite file. Delete the file, or use *Clear all*, to remove them.
 
 ## Contributing

@@ -1,5 +1,6 @@
 import type { Response } from './types';
 import { isError } from './types';
+import { apiFetch as fetch } from './http';
 import { isDataUrl, load, store, uid } from './util';
 
 export interface HistoryRow {

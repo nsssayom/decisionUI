@@ -3,6 +3,7 @@ import { blankDoc, buildRequest, fromRequest, newQuestion, RequestError } from '
 import type { Caps, Doc, Endpoint, ModelInfo, QType, Response, Tools } from './types';
 import { isError } from './types';
 import { briefOf, localStore, serverStore, titleOf, trimMedia, type HistoryRow, type HistoryStore } from './history';
+import { session } from './session.svelte';
 import { load, readDataURL, store, uid } from './util';
 
 const WIDE = 1100; // px: below this the sidebar collapses by itself
@@ -58,7 +59,36 @@ class App {
     } catch {
       /* storage unavailable */
     }
+    await session.check();
+    if (session.gated) return; // the sign-in screen is up; the app loads when someone signs in
+    this.restoreDraft();
     await this.refreshEndpoints();
+  }
+
+  /** SSO sign-in leaves the page. Keep what was typed for the trip (this tab only) and put it back on return. */
+  stashDraft(): void {
+    try {
+      sessionStorage.setItem('dui.draft', JSON.stringify(this.doc));
+    } catch {
+      /* too large or storage unavailable: the draft is lost, nothing else */
+    }
+  }
+  restoreDraft(): void {
+    try {
+      const d = sessionStorage.getItem('dui.draft');
+      if (d == null) return;
+      sessionStorage.removeItem('dui.draft');
+      const doc = JSON.parse(d);
+      if (doc && Array.isArray(doc.questions) && Array.isArray(doc.media) && Array.isArray(doc.contexts)) this.doc = doc;
+    } catch {
+      /* ignore */
+    }
+  }
+  /** Signed out on purpose: leave nothing of the last person's work on screen. */
+  reset(): void {
+    this.newDoc();
+    this.history = [];
+    this.drawer = null;
   }
 
   applyTheme(): void {

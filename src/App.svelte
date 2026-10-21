@@ -9,8 +9,19 @@
   import Drawer from './components/Drawer.svelte';
   import HistorySidebar from './components/HistorySidebar.svelte';
   import Icon from './components/Icon.svelte';
+  import SignIn from './components/SignIn.svelte';
+  import { session, type Phase } from './lib/session.svelte';
 
   onMount(() => void app.init());
+
+  // signing in after the page loaded fetches what the first, refused calls could not; signing out clears the screen
+  let prev: Phase = 'loading';
+  $effect(() => {
+    const p = session.phase;
+    if (p === 'in' && (prev === 'out' || prev === 'expired')) void app.refreshEndpoints();
+    if (p === 'out' && prev === 'in') app.reset();
+    prev = p;
+  });
 
   // the sidebar pushes the page aside on wide screens (and collapses by itself on narrow ones)
   $effect(() => {
@@ -18,6 +29,7 @@
   });
 
   function onkey(e: KeyboardEvent) {
+    if (session.gated) return;
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       void app.run();
@@ -27,6 +39,11 @@
 
 <svelte:window onkeydown={onkey} onresize={() => app.setWidth(innerWidth)} />
 
+{#if session.phase === 'loading'}
+  <!-- asking the server who this is -->
+{:else if session.gated}
+  <SignIn />
+{:else}
 <Header />
 
 <main>
@@ -51,6 +68,7 @@
 
 {#if app.toastText}
   <div class="toast" role="status">{app.toastText}</div>
+{/if}
 {/if}
 
 <style>

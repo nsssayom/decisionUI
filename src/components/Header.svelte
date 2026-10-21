@@ -1,7 +1,9 @@
 <script lang="ts">
   import { app } from '../lib/app.svelte';
   import { clickOutside } from '../lib/actions';
+  import { session } from '../lib/session.svelte';
   import Icon from './Icon.svelte';
+  import UserMenu from './UserMenu.svelte';
 
   let open = $state(false);
   let adding = $state(false);
@@ -83,6 +85,7 @@
     <button class="icon" class:on={app.historyOpen} aria-label="History" title="History" aria-pressed={app.historyOpen} onclick={() => app.toggleHistory()}><Icon name="history" /></button>
     <button class="icon" aria-label="Request and code" title="Request · code" onclick={() => (app.drawer = app.drawer ? null : 'request')}><Icon name="braces" /></button>
     <button class="icon" aria-label="Toggle theme" title="Theme" onclick={() => app.toggleTheme()}><Icon name={document.documentElement.dataset.theme === 'dark' || (!document.documentElement.dataset.theme && matchMedia('(prefers-color-scheme: dark)').matches) ? 'sun' : 'moon'} /></button>
+    {#if session.phase === 'in'}<UserMenu />{/if}
   </div>
 </header>
 
@@ -133,7 +136,7 @@
   .go { align-self: flex-end; padding: 6px 14px; border-radius: 9px; background: var(--accent); color: var(--accent-ink); font-weight: 600; font-size: 13.5px; }
   .sw { cursor: pointer; }
   .sw input { accent-color: var(--accent); width: 16px; height: 16px; }
-  .tools { display: flex; gap: 2px; }
+  .tools { display: flex; align-items: center; gap: 2px; }
   .icon { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; color: var(--ink-2); }
   .icon:hover { background: var(--sunken); color: var(--ink); }
   .icon.on { color: var(--accent); }

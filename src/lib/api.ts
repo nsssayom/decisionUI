@@ -1,5 +1,6 @@
 import type { Endpoint, ModelInfo, Response, Tools } from './types';
 import { load, store, uid } from './util';
+import { apiFetch as fetch } from './http';
 
 export class ApiError extends Error {
   constructor(
@@ -29,6 +30,7 @@ export function parseFailure(status: number, body: any, statusText = ''): ApiErr
   const bad = Object.keys(perQuestion).length;
   if (bad > 1 || (bad && typeof raw !== 'string')) message = `${bad} question${bad > 1 ? 's' : ''} can't be answered`;
   else if (bad === 1 && typeof raw === 'string') message = Object.values(perQuestion)[0];
+  else if (body?.error?.message === 'sign in required') message = 'Sign in required.';
   else if (status === 413) message = 'Too long for this model. Shorten the input, or ask fewer questions.';
   else if (status === 401 || status === 403) message = 'The endpoint needs a valid key.';
   return new ApiError(message, status, perQuestion);

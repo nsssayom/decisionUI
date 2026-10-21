@@ -31,3 +31,9 @@ export function clickOutside(node: HTMLElement, handler: () => void) {
     },
   };
 }
+
+/** Move a node to <body>, out of any ancestor (like the header's blurred bar) that would trap `position: fixed`. */
+export function portal(node: HTMLElement) {
+  document.body.appendChild(node);
+  return { destroy: () => node.remove() };
+}
