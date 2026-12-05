@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { AnswerOk } from '../../lib/types';
   import { clamp } from '../../lib/util';
+  import { boxAt } from '../../lib/track';
   let { src, track }: { src: string; track: Extract<AnswerOk, { type: 'track' }>['track'] } = $props();
   let video: HTMLVideoElement;
   let cv: HTMLCanvasElement;
@@ -11,11 +12,9 @@
     cv.width = video.videoWidth || 640;
     cv.height = video.videoHeight || 360;
     const g = cv.getContext('2d')!;
-    let cur: (typeof track)[number] | null = null;
-    for (const e of track) if (e.time <= video.currentTime + 1e-6) cur = e;
-    if (!cur?.box) return;
+    const b = boxAt(track, video.currentTime);
+    if (!b) return;
     const c = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#5b5bf0';
-    const b = cur.box;
     g.lineWidth = Math.max(3, cv.width / 180);
     g.strokeStyle = c;
     g.fillStyle = c + '22';
@@ -40,7 +39,7 @@
 <style>
   .stage { position: relative; display: inline-block; max-width: 100%; border-radius: 12px; overflow: hidden; line-height: 0; background: #000; }
   video { max-width: 100%; max-height: 320px; display: block; }
-  canvas { position: absolute; inset: 0 0 44px 0; width: 100%; height: calc(100% - 44px); pointer-events: none; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; } /* the controls float over the frame; they take no height from it */
   .line { display: flex; align-items: flex-end; gap: 3px; height: 30px; margin-top: 10px; }
   .line i { flex: 1; background: var(--accent); opacity: 0.7; border-radius: 3px; min-width: 2px; }
 </style>

@@ -16,6 +16,13 @@ const filled = (s: unknown): s is string => typeof s === 'string' && s.trim() !=
 /** The `<tag>` form that instructions and criteria refer to an asset by. */
 export const normTag = (t: string): string => `<${t.trim().replace(/^<|>$/g, '').trim()}>`;
 
+/** What a box question still lacks. It reads an image, or the video at a moment (`at`, seconds). */
+export function boxNeed(q: Question, media: Media[]): '' | 'image' | 'video' | 'image or moment' {
+  const has = (k: Media['kind']) => media.some((m) => m.kind === k);
+  if (q.at != null && Number.isFinite(q.at)) return has('video') ? '' : 'video';
+  return has('image') ? '' : has('video') ? 'image or moment' : 'image';
+}
+
 /** Never send an extension field to a server that has not said it knows it: oMLX would drop it silently, strict servers answer 422. */
 export type Send = Pick<Caps, 'ext' | 'image' | 'video'>;
 export const SEND_CORE: Send = { ext: false, image: true, video: true };
@@ -88,7 +95,10 @@ export function buildRequest(doc: Doc, model: string, strict = true, send: Send 
       if (q.type === 'choice' && keys.length > LIMITS.options) throw new RequestError(`“${name}” has too many options (${LIMITS.options} max).`);
       if (q.type === 'score' && (levels.length < LIMITS.levels[0] || levels.length > LIMITS.levels[1])) throw new RequestError(`“${name}” needs ${LIMITS.levels[0]} to ${LIMITS.levels[1]} levels.`);
       if (q.type === 'score' && new Set(levels).size !== levels.length) throw new RequestError(`“${name}” has two levels with the same text.`);
-      if (q.type === 'box' && !doc.media.some((m) => m.kind === 'image')) throw new RequestError(`“${name}” (box) needs an image.`);
+      const need = q.type === 'box' ? boxNeed(q, doc.media) : '';
+      if (need === 'video') throw new RequestError(`“${name}” (box at a moment) needs a video.`);
+      if (need === 'image') throw new RequestError(`“${name}” (box) needs an image.`);
+      if (need === 'image or moment') throw new RequestError(`“${name}” (box) needs an image, or a moment in the video (at … s).`);
       if (q.type === 'track' && !doc.media.some((m) => m.kind === 'video')) throw new RequestError(`“${name}” (track) needs a video.`);
     }
     questions[name] = o;

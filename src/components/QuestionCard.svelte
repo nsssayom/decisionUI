@@ -4,6 +4,7 @@
   import { CORE, EXT, isExt, LIMITS, QLABEL, type Question } from '../lib/types';
   import Icon from './Icon.svelte';
   import Answer from './Answer.svelte';
+  import { boxNeed } from '../lib/request';
 
   let { q }: { q: Question } = $props();
   let showSides = $state(false);
@@ -13,11 +14,12 @@
   const answer = $derived(app.result?.resp.answers?.[name]);
   const problem = $derived(app.qerrors[name] ?? '');
   const types = $derived([...CORE, ...(app.caps.ext || isExt(q.type) ? EXT : [])]);
+  const BOX_NEED = { '': '', image: 'Needs an image', video: 'Needs a video', 'image or moment': 'Set a moment, or add an image' } as const;
   const needs = $derived(
     isExt(q.type) && !app.caps.ext
       ? 'Needs extensions'
-      : q.type === 'box' && !app.doc.media.some((m) => m.kind === 'image')
-        ? 'Needs an image'
+      : q.type === 'box' && boxNeed(q, app.doc.media)
+        ? BOX_NEED[boxNeed(q, app.doc.media)]
         : q.type === 'track' && !app.doc.media.some((m) => m.kind === 'video')
           ? 'Needs a video'
           : '',

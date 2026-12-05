@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { ApiError, blamesExtension, parseFailure, parseModels } from './api';
+import { describe, expect, it, vi } from 'vitest';
+import { ApiError, blamesExtension, loadEndpoints, parseFailure, parseModels } from './api';
 
 describe('parseModels', () => {
   it('reads the OpenAI-style list (oMLX)', () => {
@@ -47,5 +47,16 @@ describe('blamesExtension', () => {
     expect(blamesExtension(new ApiError('boom', 500))).toBe(false);
     expect(blamesExtension(new ApiError('score needs at least 2 levels', 400))).toBe(false);
     expect(blamesExtension(new ApiError('questions need two options', 400))).toBe(false);
+  });
+});
+
+describe('loadEndpoints', () => {
+  it('carries the server’s word that an endpoint understands the extensions', async () => {
+    const json = (b: unknown) => new Response(JSON.stringify(b), { headers: { 'content-type': 'application/json' } });
+    vi.stubGlobal('fetch', vi.fn(async (u: string) =>
+      u === '/api/endpoints' ? json([{ name: 'local', url: 'u', key: true, ext: true }, { name: 'remote', url: 'r', key: true }]) : json({ convert: true })));
+    const { endpoints } = await loadEndpoints();
+    expect(endpoints.filter((e) => e.mode === 'proxy').map((e) => [e.id, e.ext])).toEqual([['p:local', true], ['p:remote', false]]);
+    vi.unstubAllGlobals();
   });
 });

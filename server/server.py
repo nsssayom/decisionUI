@@ -9,7 +9,7 @@ ones the proxy will talk to (no open relay). The app can also call any CORS-enab
 browser (added in its Endpoints dialog); then this server only hosts the static files.
 
   GET  /                       the app
-  GET  /api/endpoints          [{name, url, key: bool}] configured for proxying
+  GET  /api/endpoints          [{name, url, key: bool, ext: bool}] configured for proxying (ext: starts with Extensions on)
   *    /proxy/<name>/<path>    forwarded to <url>/<path> with the endpoint's key (GET /v1/models, POST /v1/systemone, ...)
   GET  /api/tools              {convert, search, read}: which context tools are available
   POST /tools/convert          raw file bytes (X-Filename, Content-Type) → {text, parts}; --docs converter, or built-in for text
@@ -446,7 +446,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/tools/read":
             return self._read(urlsplit(self.path).query)
         if path == "/api/endpoints":
-            return self._send(200, json.dumps([{"name": n, "url": e["url"], "key": bool(e["key"])} for n, e in ENDPOINTS.items()]))
+            return self._send(200, json.dumps([{"name": n, "url": e["url"], "key": bool(e["key"]), "ext": e.get("ext", False)}
+                                               for n, e in ENDPOINTS.items()]))
         if path.startswith("/proxy/"):
             return self._proxy("GET")
         if path.startswith("/api/history"):
@@ -619,6 +620,8 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8890)
     ap.add_argument("--endpoint", action="append", default=[], metavar="NAME=URL", help="endpoint to proxy (repeatable)")
     ap.add_argument("--key", action="append", default=[], metavar="NAME=KEY|@FILE", help="API key for an endpoint")
+    ap.add_argument("--ext", action="append", default=[], metavar="NAME",
+                    help="endpoint known to understand the extensions (box, track, tagged images): they start switched on there")
     ap.add_argument("--docs", metavar="URL", help="document converter base URL (PUT /process)")
     ap.add_argument("--docs-key", metavar="KEY|@FILE", help="bearer token for the converter")
     ap.add_argument("--search", metavar="URL", help="SearXNG base URL (JSON format enabled)")
@@ -647,7 +650,7 @@ def main(argv=None):
     keys = dict(k.split("=", 1) for k in a.key)
     for e in a.endpoint:
         name, url = e.split("=", 1)
-        ENDPOINTS[name] = {"url": url.rstrip("/"), "key": load_key(keys.get(name))}
+        ENDPOINTS[name] = {"url": url.rstrip("/"), "key": load_key(keys.get(name)), "ext": name in a.ext}
     HISTORY["db"] = a.db or None
     if a.egress_proxy:
         h, _, pt = a.egress_proxy.rpartition(":")

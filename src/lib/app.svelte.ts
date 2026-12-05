@@ -39,7 +39,7 @@ class App {
   caps = $derived.by((): Caps => {
     const m = this.modelInfo?.modalities;
     const known = (k: string) => (m ? m.includes(k) : 'unknown' as const);
-    return { image: known('image'), video: known('video'), ext: !!this.ext[this.endpointId], maxTokens: this.modelInfo?.maxTokens };
+    return { image: known('image'), video: known('video'), ext: this.ext[this.endpointId] ?? !!this.endpoint?.ext, maxTokens: this.modelInfo?.maxTokens };
   });
   request = $derived(buildRequest(this.doc, this.model, false, this.caps));
   stale = $derived(this.result ? JSON.stringify(this.request) !== this.result.req : false);

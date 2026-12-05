@@ -69,7 +69,7 @@ export type AnswerOk =
   | { type: 'choice'; choice: string; probabilities: Record<string, number>; confidence: number }
   | { type: 'noul'; noul: number }
   | { type: 'score'; score: number; confidence: number; legend: Record<string, string>; probabilities: Record<string, number> }
-  | { type: 'box'; box: Box | null; confidence: number }
+  | { type: 'box'; box: Box | null; confidence: number; time?: number } // time: the video moment the box was read at
   | { type: 'track'; track: { time: number; box: Box | null; confidence?: number; visible?: number }[] };
 export type Answer = AnswerOk | AnswerError;
 export const isError = (a: Answer): a is AnswerError => 'error' in a;
@@ -101,6 +101,7 @@ export interface Endpoint {
   url: string;
   key?: string;
   mode: 'proxy' | 'direct';
+  ext?: boolean; // the server says this endpoint understands the extensions: they start on (the user's own switch wins)
 }
 
 export interface Tools {

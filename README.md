@@ -68,6 +68,7 @@ Everything is a flag on `server/server.py`:
 |---|---|---|
 | `--endpoint NAME=URL` | none | System One endpoint to proxy. Repeatable. |
 | `--key NAME=KEY` or `NAME=@FILE` | none | Bearer key for that endpoint. |
+| `--ext NAME` | none | That endpoint understands box, track and tagged images: Extensions start on there. Repeatable. |
 | `--docs URL`, `--docs-key KEY` | off | A document converter (`PUT /process`: raw bytes + `X-Filename` → `[{page_content}]`) for PDF, Office and more. Text, CSV, JSON and HTML work without it. |
 | `--search URL` | off | A [SearXNG](https://github.com/searxng/searxng) instance with the JSON format enabled. Turns on web search. |
 | `--db FILE` | `~/.local/share/decisionui/history.db` | History database. `--db ''` turns history off. |
@@ -96,7 +97,7 @@ The `{ }` button in the header opens the exact request as editable JSON, and sni
 
 ### Extensions
 
-Box (where is it in the image), track (follow it in a video), tagged images and long context come from d3-turbo and are not part of the core standard. Servers differ: oMLX **silently ignores** these fields, and strict servers answer **422**. So decisionUI never sends them unless you switch **Extensions** on for that endpoint (header menu). If a server rejects one, decisionUI turns Extensions off again and shows which question was refused.
+Box (where is it in the image), track (follow it in a video), tagged images and long context come from d3-turbo and are not part of the core standard. Servers differ: oMLX **silently ignores** these fields, and strict servers answer **422**. So decisionUI never sends them unless Extensions is on for that endpoint (header menu). It starts on for an endpoint the server was started with `--ext NAME` for (one you know understands them); your own switch wins after that. If a server rejects one, decisionUI turns Extensions off again and shows which question was refused. A box question reads an image, or a video at a moment (`at`, in seconds); the answer is drawn on that frame.
 
 ## The API
 

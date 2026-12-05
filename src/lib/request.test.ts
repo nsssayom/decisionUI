@@ -70,6 +70,18 @@ describe('buildRequest', () => {
     expect(() => buildRequest(d, '', false)).not.toThrow();
   });
 
+  it('lets a box read a video at a moment, and says what is missing otherwise', () => {
+    const d = doc();
+    d.media = [{ id: 'v', kind: 'video', name: 'v', src: 'data:video/mp4;base64,VV' }];
+    d.questions = [{ ...newQuestion('box', 1), name: 'b', instructions: 'the ball', at: 1.5 }];
+    expect((buildRequest(d, '', true, EXT).questions as any).b).toEqual({ type: 'box', instructions: 'the ball', at: 1.5 });
+    d.questions[0].at = undefined;
+    expect(() => buildRequest(d, '', true, EXT)).toThrow(/needs an image, or a moment in the video/);
+    d.media = [{ id: 'i', kind: 'image', name: 'i', src: 'data:image/png;base64,II' }];
+    d.questions[0].at = 2;
+    expect(() => buildRequest(d, '', true, EXT)).toThrow(/box at a moment\) needs a video/);
+  });
+
   it('treats the question text as optional and sends yes/no descriptions', () => {
     const d = doc();
     d.questions = [{ ...newQuestion('noul', 1), name: 'u', sides: { true: 'urgent', false: '' } }];

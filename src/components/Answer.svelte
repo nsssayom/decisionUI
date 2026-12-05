@@ -6,6 +6,7 @@
   import Score from './views/Score.svelte';
   import Overlay from './views/Overlay.svelte';
   import Track from './views/Track.svelte';
+  import FrameOverlay from './views/FrameOverlay.svelte';
   import ErrorRow from './ErrorRow.svelte';
   import { pct } from '../lib/util';
 
@@ -24,12 +25,16 @@
   <Score a={answer} />
 {:else if answer.type === 'box'}
   <!-- a box is always returned; a low confidence means the target is probably not there -->
-  {#if answer.box && image}
-    {@const unlikely = (answer.confidence ?? 1) < 0.3}
+  {@const unlikely = (answer.confidence ?? 1) < 0.3}
+  {@const where = answer.time != null ? 'video' : 'image'}
+  {#if answer.box && where === 'video' && video}
+    <FrameOverlay src={video} time={answer.time!} box={answer.box} label={pct(answer.confidence ?? 1)} faint={unlikely} />
+    {#if unlikely}<p class="none">Probably not in the video at that moment</p>{/if}
+  {:else if answer.box && where === 'image' && image}
     <Overlay src={image} box={answer.box} label={pct(answer.confidence ?? 1)} faint={unlikely} />
     {#if unlikely}<p class="none">Probably not in the image</p>{/if}
   {:else}
-    <p class="none">{answer.box ? 'Add an image to see the box' : 'Probably not in the image'}</p>
+    <p class="none">{answer.box ? `Add the ${where} to see the box` : `Probably not in the ${where}`}</p>
   {/if}
 {:else if answer.type === 'track'}
   {#if video}<Track src={video} track={answer.track} />{:else}<p class="none">Add a video to see the track</p>{/if}

@@ -51,7 +51,9 @@ export async function loadEndpoints(): Promise<{ endpoints: Endpoint[]; tools: T
   try {
     const r = await fetch('/api/endpoints', { cache: 'no-store' });
     const ok = r.ok && (r.headers.get('content-type') ?? '').includes('json');
-    proxied = ok ? (await r.json()).map((e: { name: string; url: string }) => ({ id: `p:${e.name}`, name: e.name, url: e.url, mode: 'proxy' as const })) : [];
+    proxied = ok
+      ? (await r.json()).map((e: { name: string; url: string; ext?: boolean }) => ({ id: `p:${e.name}`, name: e.name, url: e.url, mode: 'proxy' as const, ext: !!e.ext }))
+      : [];
     const t = await fetch('/api/tools', { cache: 'no-store' });
     if (t.ok && ok) tools = await t.json();
   } catch {

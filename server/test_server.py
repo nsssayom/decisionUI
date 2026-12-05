@@ -52,6 +52,7 @@ class T(unittest.TestCase):
         self.assertEqual(st, 200); self.assertIn(b"mock-d3", body)
         st, body, _ = call(self.base + "/api/endpoints")
         self.assertNotIn(b"sekret", body)
+        self.assertEqual(json.loads(body), [{"name": "m", "url": f"http://127.0.0.1:{self.mock.server_port}", "key": True, "ext": False}])
         req = {"model": "x", "state": "hello", "questions": {"q": {"type": "choice", "instructions": "?", "criteria": {"a": None, "b": None}}}}
         st, body, _ = call(self.base + "/proxy/m/v1/systemone", json.dumps(req).encode(), {"Content-Type": "application/json"})
         self.assertEqual(st, 200); self.assertIn("choice", json.loads(body)["answers"]["q"])
